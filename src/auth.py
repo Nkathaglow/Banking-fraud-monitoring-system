@@ -11,7 +11,6 @@ from .config import get_settings
 from .deps import get_store
 from .signing import compute_signature
 
-# auto_error=False: we return our own generic 401. Declaring the scheme gives Swagger its "Authorize" button.
 _bearer = HTTPBearer(auto_error=False, bearerFormat="API key",
                      description="Paste your API key (starts with fgk_). Enter it once; Swagger sends it on every request.")
 _NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
@@ -19,7 +18,6 @@ _DUMMY_SECRET = b"\x00" * 32  # unknown clients cost the same work as known ones
 
 
 def _deny() -> HTTPException:
-    # One generic message for every authentication failure: no oracle for attackers.
     return HTTPException(status_code=401, detail="Unauthorized", headers={"WWW-Authenticate": "Bearer"})
 
 

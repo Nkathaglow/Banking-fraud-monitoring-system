@@ -10,7 +10,7 @@ TOLERANCE = Decimal("0.01")
 @dataclass(frozen=True)
 class Signals:
     velocity: int
-    cumulative_amount: Decimal   # includes the current transaction
+    cumulative_amount: Decimal  
     sim_recently_changed: bool
 
 
@@ -26,10 +26,6 @@ class Evaluation:
 
 
 def ledger_violations(tx) -> list[str]:
-    """Hard accounting invariants, in exact Decimal arithmetic.
-    Origin: balance must fall by `amount` (rise for CASH_IN).
-    Destination: checked for TRANSFER only (account-to-account, both balances known);
-    merchant / cash-out counterparties do not report balances."""
     problems = []
     expected_org = tx.oldbalanceOrg + tx.amount if tx.type == "CASH_IN" else tx.oldbalanceOrg - tx.amount
     if abs(tx.newbalanceOrig - expected_org) > TOLERANCE:

@@ -1,20 +1,21 @@
 import json
 import logging
+import os
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from fastapi import Body, Depends, FastAPI, HTTPException
+from fastapi import Body, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import text
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .audit import append_audit, pseudonymize
 from .auth import require_role
 from .config import get_settings
-from .database import SimEventModel, check_db, get_db
+from .database import AuditLogModel, SimEventModel, check_db, get_db
 from .decision import Signals, evaluate
 from .deps import get_bundle, get_store
 from .model_service import load_verified_bundle
@@ -28,16 +29,25 @@ logger = logging.getLogger("fraud.gateway")
 
 
 def log_event(event: str, **details):
-    """Structured logs. Only request ids, pseudonyms and decisions - never raw PII."""
     logger.info(json.dumps({"ts": datetime.now(timezone.utc).isoformat(), "event": event, **details}))
+
+
+def _cors_origins() -> list[str]:
+    raw = os.environ.get(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000,http://127.0.0.1:3000",
+    )
+    return [o.strip() for o in raw.split(",") if o.strip()]
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
-    check_db()                                                    # DB down  -> refuse to start
-    app.state.bundle = load_verified_bundle(settings.models_dir, settings.manifest_key)  # bad model -> refuse
-    app.state.store = build_store(settings.redis_url)             # Redis down -> refuse
+    check_db()                                                    
+    app.state.bundle = load_verified_bundle(settings.models_dir, settings.manifest_key) 
+    app.state.store = build_store(settings.redis_url)            
+    if "*" in _cors_origins():
+        logger.warning("CORS_ORIGINS contains '*': any website can call this API from a browser. Dev only.")
     log_event("STARTUP_OK", model_sha256=app.state.bundle.model_sha256)
     yield
 
@@ -53,14 +63,6 @@ app = FastAPI(
     docs_url="/docs" if _settings.enable_docs else None,
     redoc_url=None,
     openapi_url="/openapi.json" if _settings.enable_docs else None,
-)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
 )
 
 
@@ -80,6 +82,16 @@ async def security_middleware(request, call_next):
     return response
 
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["Retry-After"],
+)
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -87,38 +99,43 @@ def health():
 
 @app.get("/audit-logs")
 def get_audit_logs(
+    limit: int = Query(100, ge=1, le=500),
     client_id: str = Depends(require_role("txn")),
     db: Session = Depends(get_db),
 ):
-    """Fetches persistent audit records from the database for the Bank Fraud Ops dashboard."""
+
+    if not get_settings().clients[client_id].verbose:
+        # A production transaction key must not be able to read the whole audit trail.
+        raise HTTPException(status_code=403, detail="Forbidden")
     try:
-        rows = db.execute(
-            text(
-                "SELECT id, request_id, account_hash, transaction_type, amount, "
-                "decision, risk_level, decision_source, ml_probability, security_threat, "
-                "message, timestamp FROM audit_logs ORDER BY id DESC LIMIT 100"
-            )
-        ).mappings().all()
-        return [
-            {
-                "audit_id": r["id"],
-                "request_id": r["request_id"],
-                "account_hash": r["account_hash"],
-                "type": r["transaction_type"],
-                "amount": float(r["amount"]) if r["amount"] is not None else 0.0,
-                "decision": r["decision"],
-                "risk_level": r["risk_level"],
-                "decision_source": r["decision_source"],
-                "fraud_probability": float(r["ml_probability"]) if r["ml_probability"] is not None else 0.0,
-                "security_threat": r["security_threat"],
-                "reason": r["message"],
-                "timestamp": r["timestamp"].isoformat() if hasattr(r["timestamp"], "isoformat") else str(r["timestamp"]),
-            }
-            for r in rows
-        ]
+        rows = db.scalars(select(AuditLogModel).order_by(AuditLogModel.id.desc()).limit(limit)).all()
     except Exception:
-        logger.exception("Failed to query audit_logs table")
-        return []
+        logger.exception("audit-logs query failed")
+        raise HTTPException(status_code=503, detail={"error": "service_unavailable"})
+
+    def iso(ts):
+        if ts is None:
+            return None
+        return (ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)).isoformat()  # naive values are UTC
+
+    log_event("AUDIT_LOGS_READ", client_id=client_id, rows=len(rows))
+    return [
+        {
+            "audit_id": r.id,
+            "request_id": r.request_id,
+            "account_hash": r.account_hash,
+            "type": r.transaction_type,
+            "amount": float(r.amount) if r.amount is not None else None,
+            "decision": r.decision,
+            "risk_level": r.risk_level,
+            "decision_source": r.decision_source,
+            "fraud_probability": float(r.ml_probability) if r.ml_probability is not None else None,
+            "security_threat": r.security_threat,
+            "reason": r.message,
+            "timestamp": iso(r.timestamp),
+        }
+        for r in rows
+    ]
 
 
 @app.post("/predict", response_model=DecisionResponse, response_model_exclude_none=True)
